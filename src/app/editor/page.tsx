@@ -38,6 +38,8 @@ import {
   Redo,
 } from 'lucide-react';
 import { marked } from 'marked';
+import LinkSuggestionMenu, { SuggestionOption } from '@/components/LinkSuggestionMenu';
+import { LinkContext, buildWikilink, extractLinkHeadings, findLinkContext, rankNotes } from '@/lib/wikilink';
 
 export default function EditorPage() {
   return (
@@ -54,16 +56,9 @@ interface NoteIndexItem {
   slug: string;
   category: string;
   worlds: string[];
+  aliases: string[];
   cleanTitle: string;
   tokens: string[];
-}
-
-interface SuggestionOption {
-  title: string;
-  slug?: string;
-  category?: string;
-  worlds?: string[];
-  isStub?: boolean;
 }
 
 interface LinkSuggestionState {
@@ -72,7 +67,7 @@ interface LinkSuggestionState {
   startIndex: number;
   endIndex: number;
   matchedText: string;
-  isBracketMode: boolean;
+  mode: 'note' | 'heading' | 'quick';
   field: 'content' | 'abstract' | 'notes';
 }
 
@@ -190,6 +185,9 @@ function EditorContent() {
   const [indexedNotes, setIndexedNotes] = useState<NoteIndexItem[]>([]);
   const [linkSuggestion, setLinkSuggestion] = useState<LinkSuggestionState | null>(null);
   const linkCheckTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const dismissedLinkRef = useRef<number | null>(null);
+  const wrappedTextRef = useRef<{ start: number; text: string } | null>(null);
+  const headingCacheRef = useRef<Map<string, Array<{ level: number; text: string }>>>(new Map());
 
   // Undo / Redo History Stacks
   const undoStackRef = useRef<Record<'content' | 'abstract' | 'notes', HistorySnapshot[]>>({
@@ -384,6 +382,7 @@ function EditorContent() {
               slug: n.slug,
               category: n.category,
               worlds: n.worlds || [],
+              aliases: n.aliases || [],
               cleanTitle,
               tokens,
             };
@@ -513,7 +512,7 @@ function EditorContent() {
     else if (field === 'notes') setSessionNotes(newVal);
     else setContent(newVal);
 
-    triggerFuzzyLinkCheck(newVal, selStart, field);
+    triggerFuzzyLinkCheck(newVal, selEnd, field);
   };
 
   const insertText = (before: string, after: string = '') => {
@@ -576,121 +575,147 @@ function EditorContent() {
     }
   };
 
-  const applyLinkSuggestion = (selected: SuggestionOption) => {
+  // Writes straight to the textarea so the cursor is correct before the next keystroke arrives
+  const commitEdit = (ta: HTMLTextAreaElement, newContent: string, selStart: number, selEnd: number = selStart) => {
+    saveHistorySnapshot(activeFieldRef.current);
+    ta.value = newContent;
+    ta.focus();
+    ta.setSelectionRange(selStart, selEnd);
+    updateActiveContent(newContent);
+  };
+
+  // then: 'close' leaves the cursor after the link, '|' in the display text, '#' opens heading suggestions
+  const applyLinkSuggestion = (selected: SuggestionOption, then: 'close' | '|' | '#' = 'close') => {
     if (!linkSuggestion) return;
     const ta = getActiveTextarea();
     if (!ta) return;
-
-    saveHistorySnapshot(activeFieldRef.current);
-
     const val = ta.value;
-    const { startIndex, endIndex, matchedText, isBracketMode } = linkSuggestion;
 
-    let linkStr = '';
-    if (isBracketMode) {
-      const hasClosing = val.slice(endIndex, endIndex + 2) === ']]';
-      linkStr = `[[${selected.title}]]`;
-      const replaceEnd = hasClosing ? endIndex + 2 : endIndex;
-      const newContent = val.substring(0, startIndex) + linkStr + val.substring(replaceEnd);
-      updateActiveContent(newContent);
+    if (linkSuggestion.mode === 'quick') {
+      const { startIndex, endIndex, matchedText } = linkSuggestion;
       setLinkSuggestion(null);
-
-      setTimeout(() => {
-        ta.focus();
-        const newCursor = startIndex + linkStr.length;
-        ta.setSelectionRange(newCursor, newCursor);
-      }, 0);
+      if (val.slice(startIndex, endIndex) !== matchedText) return;
+      const isExact = matchedText.toLowerCase() === selected.target.toLowerCase();
+      const link = buildWikilink(selected.target, isExact ? undefined : matchedText);
+      commitEdit(ta, val.substring(0, startIndex) + link + val.substring(endIndex), startIndex + link.length);
       return;
-    } else {
-      const isExact = matchedText.toLowerCase() === selected.title.toLowerCase();
-      linkStr = isExact ? `[[${selected.title}]]` : `[[${selected.title}|${matchedText}]]`;
-      const newContent = val.substring(0, startIndex) + linkStr + val.substring(endIndex);
-      updateActiveContent(newContent);
-      setLinkSuggestion(null);
-
-      setTimeout(() => {
-        ta.focus();
-        const newCursor = startIndex + linkStr.length;
-        ta.setSelectionRange(newCursor, newCursor);
-      }, 0);
     }
+
+    const ctx = findLinkContext(val, ta.selectionEnd);
+    if (!ctx) {
+      setLinkSuggestion(null);
+      return;
+    }
+    const wrapped = wrappedTextRef.current;
+    const wrappedText = wrapped && wrapped.start === ctx.start && wrapped.text === ctx.query ? wrapped.text : '';
+    const keepAlias = ctx.alias || selected.alias || (wrappedText.toLowerCase() === selected.target.toLowerCase() ? '' : wrappedText);
+
+    let link: string;
+    let cursorInLink: number;
+    if (then === '#') {
+      link = `[[${selected.target}#${ctx.alias ? `|${ctx.alias}` : ''}]]`;
+      cursorInLink = selected.target.length + 3;
+    } else if (then === '|') {
+      link = `[[${selected.target}|${keepAlias}]]`;
+      cursorInLink = selected.target.length + 3 + keepAlias.length;
+    } else {
+      link = buildWikilink(selected.target, keepAlias);
+      cursorInLink = link.length;
+    }
+
+    const newContent = val.substring(0, ctx.start) + link + val.substring(ctx.end);
+    const cursor = ctx.start + cursorInLink;
+    wrappedTextRef.current = null;
+    commitEdit(ta, newContent, cursor);
+    setLinkSuggestion(null);
+    if (then === '#') runLinkCheck(newContent, cursor, activeFieldRef.current);
+  };
+
+  const showLinkSuggestion = (next: Omit<LinkSuggestionState, 'selectedIndex'>) => {
+    setLinkSuggestion(prev => {
+      const unchanged = prev && prev.field === next.field && prev.startIndex === next.startIndex && prev.matchedText === next.matchedText;
+      return { ...next, selectedIndex: unchanged ? Math.min(prev.selectedIndex, next.suggestions.length - 1) : 0 };
+    });
+  };
+
+  const loadHeadings = (slug: string) => {
+    headingCacheRef.current.set(slug, []);
+    fetch(`/api/notes/get?slug=${encodeURIComponent(slug)}`)
+      .then(res => res.json())
+      .then(data => {
+        headingCacheRef.current.set(slug, extractLinkHeadings(data.note?.rawContent || ''));
+        const ta = document.activeElement;
+        if (ta instanceof HTMLTextAreaElement) runLinkCheck(ta.value, ta.selectionEnd, activeFieldRef.current);
+      })
+      .catch(() => headingCacheRef.current.delete(slug));
+  };
+
+  // Suggestions while the cursor is inside [[...]]
+  const suggestInsideLink = (text: string, ctx: LinkContext, field: 'content' | 'abstract' | 'notes') => {
+    if (ctx.inAlias || dismissedLinkRef.current === ctx.start) {
+      setLinkSuggestion(null);
+      return;
+    }
+
+    const hashIndex = ctx.query.indexOf('#');
+    let mode: 'note' | 'heading' = 'note';
+    let suggestions: SuggestionOption[] = [];
+
+    if (hashIndex !== -1) {
+      mode = 'heading';
+      const page = ctx.query.slice(0, hashIndex).trim();
+      const headingQuery = ctx.query.slice(hashIndex + 1).trim().toLowerCase();
+      let headings: Array<{ level: number; text: string }> = [];
+      if (!page) {
+        headings = extractLinkHeadings(articleType === 'session' ? `${sessionAbstract}\n${sessionNotes}` : text);
+      } else {
+        const lower = page.toLowerCase();
+        const note = indexedNotes.find(n => n.cleanTitle === lower || n.aliases.some(a => a.toLowerCase() === lower));
+        if (note) {
+          const cached = headingCacheRef.current.get(note.slug);
+          if (cached) headings = cached;
+          else loadHeadings(note.slug);
+        }
+      }
+      suggestions = headings
+        .filter(h => h.text.toLowerCase().includes(headingQuery))
+        .map(h => ({ kind: 'heading' as const, target: `${page}#${h.text}`, label: h.text, detail: `H${h.level}` }));
+    } else {
+      const query = ctx.query.trim();
+      const matches = rankNotes(indexedNotes, query);
+      suggestions = matches.map(m => ({
+        kind: 'note' as const,
+        target: m.note.title,
+        label: m.alias || m.note.title,
+        alias: m.alias,
+        detail: m.note.category,
+      }));
+      if (query && !matches.some(m => m.score >= 99)) {
+        suggestions.push({ kind: 'stub', target: query, label: `Link new page "${query}"`, detail: 'stub' });
+      }
+    }
+
+    if (suggestions.length === 0) {
+      setLinkSuggestion(null);
+      return;
+    }
+    showLinkSuggestion({ suggestions, startIndex: ctx.start, endIndex: ctx.end, matchedText: ctx.query, mode, field });
   };
 
   const runLinkCheck = (text: string, cursorPos: number, field: 'content' | 'abstract' | 'notes') => {
+    const ctx = findLinkContext(text, cursorPos);
+    if (ctx) {
+      suggestInsideLink(text, ctx, field);
+      return;
+    }
+    dismissedLinkRef.current = null;
+
     if (!indexedNotes || indexedNotes.length === 0 || cursorPos === 0) {
       setLinkSuggestion(null);
       return;
     }
 
     const textBefore = text.slice(0, cursorPos);
-
-    // 1. Bracket Mode: Check if cursor is inside an unclosed [[
-    const lastOpenBracket = textBefore.lastIndexOf('[[');
-    if (lastOpenBracket !== -1) {
-      const lastCloseBracket = textBefore.lastIndexOf(']]');
-      if (lastCloseBracket < lastOpenBracket) {
-        const bracketContent = textBefore.slice(lastOpenBracket + 2);
-        if (!bracketContent.includes('\n')) {
-          const query = bracketContent.trim().toLowerCase();
-          const matches: SuggestionOption[] = indexedNotes
-            .map(n => {
-              if (!query) return { note: n, score: 50 };
-              const cleanT = n.cleanTitle;
-              if (cleanT === query) return { note: n, score: 100 };
-              if (cleanT.startsWith(query)) return { note: n, score: 90 };
-              if (n.tokens.some(t => t.startsWith(query))) return { note: n, score: 80 };
-              if (cleanT.includes(query)) return { note: n, score: 70 };
-              if (query.length >= 4 && n.tokens.some(t => isLevenshtein1(t, query))) return { note: n, score: 60 };
-              return { note: n, score: 0 };
-            })
-            .filter(m => m.score > 0)
-            .sort((a, b) => b.score - a.score || a.note.title.localeCompare(b.note.title))
-            .map(m => ({
-              title: m.note.title,
-              slug: m.note.slug,
-              category: m.note.category,
-              worlds: m.note.worlds,
-              isStub: false,
-            }));
-
-          const suggestions: SuggestionOption[] = matches.slice(0, 5);
-
-          // If query is non-empty and doesn't exactly match an existing note, offer stub creation option!
-          if (query && !matches.some(m => m.title.toLowerCase() === query)) {
-            suggestions.push({
-              title: bracketContent.trim(),
-              category: 'stub',
-              isStub: true,
-            });
-          }
-
-          if (suggestions.length > 0) {
-            setLinkSuggestion({
-              suggestions,
-              selectedIndex: 0,
-              startIndex: lastOpenBracket,
-              endIndex: cursorPos,
-              matchedText: bracketContent,
-              isBracketMode: true,
-              field,
-            });
-            return;
-          }
-        }
-      }
-    }
-
-    // 2. Check if cursor is inside an already closed [[...]]
-    const nextCloseBracket = text.indexOf(']]', cursorPos);
-    const nextOpenBracket = text.indexOf('[[', cursorPos);
-    if (nextCloseBracket !== -1 && (nextOpenBracket === -1 || nextCloseBracket < nextOpenBracket)) {
-      const prevOpenBracket = text.lastIndexOf('[[', cursorPos);
-      const prevCloseBracket = text.lastIndexOf(']]', cursorPos);
-      if (prevOpenBracket !== -1 && prevOpenBracket > prevCloseBracket) {
-        setLinkSuggestion(null);
-        return;
-      }
-    }
 
     // 3. Plain Text Mode
     const lastChar = textBefore[textBefore.length - 1];
@@ -778,19 +803,12 @@ function EditorContent() {
       const topMatch = bestMatches[0];
       const uniqueNotes = Array.from(new Set(bestMatches.map(m => m.note))).slice(0, 4);
 
-      setLinkSuggestion({
-        suggestions: uniqueNotes.map(n => ({
-          title: n.title,
-          slug: n.slug,
-          category: n.category,
-          worlds: n.worlds,
-          isStub: false,
-        })),
-        selectedIndex: 0,
+      showLinkSuggestion({
+        suggestions: uniqueNotes.map(n => ({ kind: 'note' as const, target: n.title, label: n.title, detail: n.category })),
         startIndex: topMatch.startOffset,
         endIndex: topMatch.startOffset + topMatch.candidate.length,
         matchedText: topMatch.candidate,
-        isBracketMode: false,
+        mode: 'quick',
         field,
       });
     } else {
@@ -802,6 +820,11 @@ function EditorContent() {
     activeFieldRef.current = field;
     if (linkCheckTimeoutRef.current) {
       clearTimeout(linkCheckTimeoutRef.current);
+    }
+    // Inside [[...]] respond immediately; plain-text matching is debounced
+    if (findLinkContext(text, cursorPos)) {
+      runLinkCheck(text, cursorPos, field);
+      return;
     }
     linkCheckTimeoutRef.current = setTimeout(() => {
       runLinkCheck(text, cursorPos, field);
@@ -1197,21 +1220,42 @@ function EditorContent() {
       }
     }
 
-    // 2. Bracket Auto-Pairing: Typing '[' immediately after '[' inserts ']]'
-    if (e.key === '[' && !e.ctrlKey && !e.metaKey && !e.altKey && selectionStart === selectionEnd) {
-      if (selectionStart > 0 && value[selectionStart - 1] === '[') {
+    // 2. Brackets: typing [[ inserts the closing ]], and wraps any selected text
+    if (e.key === '[' && !e.ctrlKey && !e.metaKey) {
+      const hasSelection = selectionStart !== selectionEnd;
+      const selected = value.substring(selectionStart, selectionEnd);
+      const secondBracket = value[selectionStart - 1] === '[';
+
+      if (hasSelection && !selected.includes('\n')) {
         e.preventDefault();
-        saveHistorySnapshot(activeFieldRef.current);
-        const newContent = value.substring(0, selectionStart) + '[]]';
-        updateActiveContent(newContent);
-        setTimeout(() => {
-          ta.focus();
-          const newPos = selectionStart + 1; // positioned between [[ and ]]
-          ta.setSelectionRange(newPos, newPos);
-          triggerFuzzyLinkCheck(newContent, newPos, activeFieldRef.current);
-        }, 0);
+        const newContent = value.substring(0, selectionStart) + `[${selected}]` + value.substring(selectionEnd);
+        commitEdit(ta, newContent, selectionStart + 1, selectionEnd + 1);
+        if (secondBracket && value[selectionEnd] === ']') {
+          wrappedTextRef.current = { start: selectionStart - 1, text: selected };
+          dismissedLinkRef.current = null;
+          triggerFuzzyLinkCheck(newContent, selectionEnd + 1, activeFieldRef.current);
+        }
         return;
       }
+
+      if (!hasSelection && secondBracket && value[selectionStart - 2] !== '[') {
+        e.preventDefault();
+        const alreadyClosed = value.startsWith(']]', selectionStart);
+        const newContent = value.substring(0, selectionStart) + (alreadyClosed ? '[' : '[]]') + value.substring(selectionStart);
+        dismissedLinkRef.current = null;
+        commitEdit(ta, newContent, selectionStart + 1);
+        triggerFuzzyLinkCheck(newContent, selectionStart + 1, activeFieldRef.current);
+        return;
+      }
+    }
+
+    // Backspace inside an empty [[]] removes the whole pair
+    if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && selectionStart === selectionEnd &&
+        value.slice(selectionStart - 2, selectionStart + 2) === '[[]]') {
+      e.preventDefault();
+      commitEdit(ta, value.substring(0, selectionStart - 2) + value.substring(selectionStart + 2), selectionStart - 2);
+      setLinkSuggestion(null);
+      return;
     }
 
     // Skip over closing bracket if typed
@@ -1231,46 +1275,57 @@ function EditorContent() {
     const onTableLine = isTableLine(currentLine);
 
     // 3. Handle Link Suggestion Keyboard Shortcuts
-    if (linkSuggestion && linkSuggestion.suggestions.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setLinkSuggestion(prev =>
-          prev ? { ...prev, selectedIndex: (prev.selectedIndex + 1) % prev.suggestions.length } : null
-        );
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setLinkSuggestion(prev =>
-          prev ? { ...prev, selectedIndex: (prev.selectedIndex - 1 + prev.suggestions.length) % prev.suggestions.length } : null
-        );
-        return;
-      }
+    if (linkSuggestion && linkSuggestion.suggestions.length > 0 && !e.nativeEvent.isComposing) {
+      const inLink = linkSuggestion.mode !== 'quick';
+      const chosen = linkSuggestion.suggestions[linkSuggestion.selectedIndex] || linkSuggestion.suggestions[0];
+
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (inLink) dismissedLinkRef.current = linkSuggestion.startIndex;
         setLinkSuggestion(null);
         return;
       }
 
-      if (linkSuggestion.isBracketMode) {
-        if (e.key === 'Tab' || e.key === 'Enter') {
+      if (inLink) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault();
-          const chosen = linkSuggestion.suggestions[linkSuggestion.selectedIndex] || linkSuggestion.suggestions[0];
+          const step = e.key === 'ArrowDown' ? 1 : -1;
+          setLinkSuggestion(prev =>
+            prev ? { ...prev, selectedIndex: (prev.selectedIndex + step + prev.suggestions.length) % prev.suggestions.length } : null
+          );
+          return;
+        }
+        if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
+          e.preventDefault();
           applyLinkSuggestion(chosen);
           return;
         }
-      } else {
-        // Plain text suggestion:
-        // Inside a table, NEVER let plain text suggestions intercept Tab!
-        if (onTableLine && e.key === 'Tab') {
-          setLinkSuggestion(null);
-          // fall through to table tab navigation!
-        } else if (e.key === 'Tab') {
+        const hasQuery = linkSuggestion.matchedText.trim().length > 0;
+        if (e.key === '|' && hasQuery) {
           e.preventDefault();
-          const chosen = linkSuggestion.suggestions[linkSuggestion.selectedIndex] || linkSuggestion.suggestions[0];
-          applyLinkSuggestion(chosen);
+          applyLinkSuggestion(chosen, '|');
           return;
         }
+        if (e.key === '#' && hasQuery && linkSuggestion.mode === 'note') {
+          e.preventDefault();
+          applyLinkSuggestion(chosen, '#');
+          return;
+        }
+      } else if (e.key === 'Tab' && !e.shiftKey && !onTableLine) {
+        // Plain text suggestions only claim Tab, and never inside a table
+        e.preventDefault();
+        applyLinkSuggestion(chosen);
+        return;
+      }
+    }
+
+    // Tab / Enter at the end of a link's display text jumps past the closing ]]
+    if ((e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey && selectionStart === selectionEnd && value.startsWith(']]', selectionStart)) {
+      if (findLinkContext(value, selectionStart)) {
+        e.preventDefault();
+        ta.setSelectionRange(selectionStart + 2, selectionStart + 2);
+        setLinkSuggestion(null);
+        return;
       }
     }
 
@@ -2679,10 +2734,11 @@ function EditorContent() {
                   ref={abstractTextareaRef}
                   value={sessionAbstract}
                   onChange={e => handleTypingChange(e, 'abstract')}
-                  onClick={e => triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'abstract')}
+                  onClick={e => triggerFuzzyLinkCheck(e.currentTarget.value, e.currentTarget.selectionEnd, 'abstract')}
+                  onBlur={() => setLinkSuggestion(null)}
                   onKeyUp={e => {
-                    if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
-                      triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'abstract');
+                    if (!['Tab', 'Escape', 'Enter', 'ArrowDown', 'ArrowUp', 'Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) {
+                      triggerFuzzyLinkCheck(e.currentTarget.value, e.currentTarget.selectionEnd, 'abstract');
                     }
                   }}
                   onKeyDown={handleEditorKeyDown}
@@ -2695,10 +2751,14 @@ function EditorContent() {
                   className="w-full h-36 bg-blue-950/30 border border-blue-800/50 rounded-lg p-3.5 text-sm font-sans text-blue-100 placeholder-blue-300/40 focus:outline-none focus:border-blue-500 leading-relaxed resize-y"
                 />
                 {linkSuggestion && linkSuggestion.field === 'abstract' && (
-                  <LinkSuggestionBox
-                    suggestion={linkSuggestion}
+                  <LinkSuggestionMenu
+                    textarea={abstractTextareaRef.current}
+                    anchorIndex={linkSuggestion.startIndex}
+                    mode={linkSuggestion.mode}
+                    options={linkSuggestion.suggestions}
+                    selectedIndex={linkSuggestion.selectedIndex}
                     onApply={applyLinkSuggestion}
-                    onDismiss={() => setLinkSuggestion(null)}
+                    onHover={index => setLinkSuggestion(prev => (prev ? { ...prev, selectedIndex: index } : null))}
                   />
                 )}
               </div>
@@ -2720,10 +2780,11 @@ function EditorContent() {
                   ref={notesTextareaRef}
                   value={sessionNotes}
                   onChange={e => handleTypingChange(e, 'notes')}
-                  onClick={e => triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'notes')}
+                  onClick={e => triggerFuzzyLinkCheck(e.currentTarget.value, e.currentTarget.selectionEnd, 'notes')}
+                  onBlur={() => setLinkSuggestion(null)}
                   onKeyUp={e => {
-                    if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
-                      triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'notes');
+                    if (!['Tab', 'Escape', 'Enter', 'ArrowDown', 'ArrowUp', 'Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) {
+                      triggerFuzzyLinkCheck(e.currentTarget.value, e.currentTarget.selectionEnd, 'notes');
                     }
                   }}
                   onKeyDown={handleEditorKeyDown}
@@ -2736,10 +2797,14 @@ function EditorContent() {
                   className="w-full h-96 bg-obsidian-surface border border-obsidian-border rounded-xl p-4 text-sm font-mono text-white focus:outline-none focus:border-obsidian-purple leading-relaxed resize-y"
                 />
                 {linkSuggestion && linkSuggestion.field === 'notes' && (
-                  <LinkSuggestionBox
-                    suggestion={linkSuggestion}
+                  <LinkSuggestionMenu
+                    textarea={notesTextareaRef.current}
+                    anchorIndex={linkSuggestion.startIndex}
+                    mode={linkSuggestion.mode}
+                    options={linkSuggestion.suggestions}
+                    selectedIndex={linkSuggestion.selectedIndex}
                     onApply={applyLinkSuggestion}
-                    onDismiss={() => setLinkSuggestion(null)}
+                    onHover={index => setLinkSuggestion(prev => (prev ? { ...prev, selectedIndex: index } : null))}
                   />
                 )}
               </div>
@@ -2751,13 +2816,14 @@ function EditorContent() {
               ref={textareaRef}
               value={content}
               onChange={e => handleTypingChange(e, 'content')}
-              onClick={e => triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'content')}
+              onClick={e => triggerFuzzyLinkCheck(e.currentTarget.value, e.currentTarget.selectionEnd, 'content')}
+                  onBlur={() => setLinkSuggestion(null)}
               onKeyUp={e => {
-                if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
-                  triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'content');
-                }
-              }}
-              onKeyDown={handleEditorKeyDown}
+                    if (!['Tab', 'Escape', 'Enter', 'ArrowDown', 'ArrowUp', 'Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) {
+                      triggerFuzzyLinkCheck(e.currentTarget.value, e.currentTarget.selectionEnd, 'content');
+                    }
+                  }}
+                  onKeyDown={handleEditorKeyDown}
               onFocus={() => {
                 activeFieldRef.current = 'content';
               }}
@@ -2767,12 +2833,16 @@ function EditorContent() {
               className="w-full h-[550px] bg-obsidian-surface border border-obsidian-border rounded-xl p-4 text-sm font-mono text-white focus:outline-none focus:border-obsidian-purple leading-relaxed resize-y"
             />
             {linkSuggestion && linkSuggestion.field === 'content' && (
-              <LinkSuggestionBox
-                suggestion={linkSuggestion}
-                onApply={applyLinkSuggestion}
-                onDismiss={() => setLinkSuggestion(null)}
-              />
-            )}
+                  <LinkSuggestionMenu
+                    textarea={textareaRef.current}
+                    anchorIndex={linkSuggestion.startIndex}
+                    mode={linkSuggestion.mode}
+                    options={linkSuggestion.suggestions}
+                    selectedIndex={linkSuggestion.selectedIndex}
+                    onApply={applyLinkSuggestion}
+                    onHover={index => setLinkSuggestion(prev => (prev ? { ...prev, selectedIndex: index } : null))}
+                  />
+                )}
           </div>
         )}
       </div>
@@ -3046,94 +3116,6 @@ function EditorContent() {
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-function LinkSuggestionBox({
-  suggestion,
-  onApply,
-  onDismiss,
-}: {
-  suggestion: LinkSuggestionState;
-  onApply: (item: SuggestionOption) => void;
-  onDismiss: () => void;
-}) {
-  return (
-    <div
-      className="absolute left-4 right-4 sm:left-auto sm:right-6 bottom-4 z-40 max-w-full sm:max-w-xl bg-obsidian-surface/98 backdrop-blur-md border border-obsidian-purpleBorder rounded-xl shadow-2xl p-2.5 space-y-2 select-none animate-in fade-in slide-in-from-bottom-2 duration-150"
-      onMouseDown={e => e.stopPropagation()}
-    >
-      <div className="flex items-center justify-between text-xs text-obsidian-textMuted border-b border-obsidian-borderSubtle pb-1.5 px-1">
-        <div className="flex items-center space-x-1.5 font-semibold text-obsidian-purpleLight">
-          <Sparkles className="w-3.5 h-3.5 text-obsidian-purpleLight animate-pulse" />
-          <span>{suggestion.isBracketMode ? 'Link Suggestions' : 'Quick Link'}</span>
-        </div>
-        <div className="flex items-center space-x-2 text-[10px] text-obsidian-textFaint font-mono">
-          <span>↑↓ Navigate</span>
-          <span>·</span>
-          <span>Tab / ↵ Select</span>
-          <span>·</span>
-          <span>Esc Dismiss</span>
-          <button
-            type="button"
-            onMouseDown={e => {
-              e.preventDefault();
-              onDismiss();
-            }}
-            className="p-0.5 rounded hover:text-white transition-colors ml-1 cursor-pointer"
-            title="Dismiss (Esc)"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1.5 max-h-36 overflow-y-auto">
-        {suggestion.suggestions.map((item, idx) => {
-          const isSelected = idx === suggestion.selectedIndex;
-          const isStub = Boolean(item.isStub);
-
-          return (
-            <button
-              key={`${item.title}-${idx}`}
-              type="button"
-              onMouseDown={e => {
-                e.preventDefault();
-                onApply(item);
-              }}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-medium transition-all flex items-center space-x-1.5 cursor-pointer shadow-sm ${
-                isSelected
-                  ? 'bg-obsidian-purple text-white ring-1 ring-purple-400 border border-purple-400/50 shadow-md scale-[1.02]'
-                  : isStub
-                  ? 'bg-amber-950/30 text-amber-300 hover:bg-amber-900/40 border border-amber-800/40'
-                  : 'bg-obsidian-card hover:bg-obsidian-hover text-zinc-300 hover:text-white border border-obsidian-border'
-              }`}
-            >
-              {isStub ? (
-                <span className="flex items-center space-x-1 text-amber-300">
-                  <Plus className="w-3 h-3" />
-                  <span>Create Stub: <strong>[[{item.title}]]</strong></span>
-                </span>
-              ) : (
-                <>
-                  <span>[[{item.title}]]</span>
-                  {item.category && (
-                    <span className="text-[9px] px-1 py-0.2 rounded bg-obsidian-surface text-obsidian-textFaint uppercase font-mono border border-obsidian-borderSubtle">
-                      {item.category}
-                    </span>
-                  )}
-                </>
-              )}
-              {isSelected && (
-                <span className="text-[9px] px-1 py-0.2 rounded bg-black/40 text-purple-200 font-sans font-normal border border-purple-300/30 ml-1">
-                  ↵
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
     </div>
   );
 }

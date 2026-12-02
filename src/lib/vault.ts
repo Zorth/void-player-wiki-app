@@ -984,6 +984,16 @@ export function renderMarkdown(content: string, titleMap?: Map<string, string>):
   // Restore LaTeX math spans
   parsedHtml = parsedHtml.replace(/%%MATH_SPAN_(\d+)%%/g, (_, idx) => mathSpans[Number(idx)]);
 
+  // Give headings ids so [[Note#Heading]] links can jump to them
+  const headingIds = new Map<string, number>();
+  parsedHtml = parsedHtml.replace(/<h([1-6])>([\s\S]*?)<\/h\1>/g, (match, level, inner) => {
+    const base = slugify(inner.replace(/<span class="footnote-wrapper[\s\S]*$/, '').replace(/<[^>]+>/g, '').replace(/&#?\w+;/g, ''));
+    if (!base) return match;
+    const seen = headingIds.get(base) || 0;
+    headingIds.set(base, seen + 1);
+    return `<h${level} id="${seen ? `${base}-${seen}` : base}" class="scroll-mt-24">${inner}</h${level}>`;
+  });
+
   // Render collected Footnotes at the bottom if any were used
   if (usedFootnotes.length > 0) {
     let fnHtml = '<section class="footnotes mt-12 pt-6 border-t border-obsidian-border text-xs text-obsidian-textMuted space-y-2.5">';

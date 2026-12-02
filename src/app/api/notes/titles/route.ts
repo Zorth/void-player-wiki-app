@@ -12,6 +12,7 @@ export async function GET() {
       slug: n.slug,
       category: n.category,
       worlds: n.worlds,
+      aliases: n.aliases,
       tags: n.tags,
       abstract: n.abstract ? n.abstract.slice(0, 100) : undefined,
     }));

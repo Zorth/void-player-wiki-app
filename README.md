@@ -28,7 +28,7 @@ A high-performance living world campaign wiki and knowledge base for **The Void*
 ```
 
 The system is designed with a **file-first architecture**:
-1. **Markdown Vault (`/data/vault`)**: The authoritative source of truth for all campaign notes, lore, character backstories, and session debriefs. Standard Obsidian frontmatter, callouts (`> [!note]`), LaTeX math (`$$...$$`), and wikilinks (`[[Note|Alias]]`) are fully parsed and rendered.
+1. **Markdown Vault (`/data/vault`)**: The authoritative source of truth for all campaign notes, lore, character backstories, and session debriefs. Standard Obsidian frontmatter, callouts (`> [!note]`), LaTeX math (`$$...$$`), and wikilinks (`[[Note|Alias]]`, `[[Note#Heading]]`) are fully parsed and rendered. Headings get anchor IDs so heading links jump to their section.
 2. **Guild Platform Integration**: Live synchronization of player characters, session attendees, GM assignments, quest tracking, and interactive world map embeds.
 3. **SQLite Database (`data/wiki.db`)**: Lightweight, persistent storage for user permission flags (edit access) and article comment threads.
 
@@ -49,9 +49,9 @@ The application implements multi-tier performance enhancements ensuring fast pag
 - Guild API responses are cached in memory with a 5-minute TTL to respect upstream rate limits.
 
 ### 3. Real-Time Client-Side Link Autocomplete
-- When drafting content in the Web Editor, note titles and aliases are fetched once on mount.
-- Real-time fuzzy link detection (Levenshtein distance $\le 1$ and trailing phrase matching) executes 100% client-side with a 60ms debounce. Keystrokes generate **zero** server requests or disk I/O.
-- Press **`Tab`** or click suggestions to instantly insert internal wikilinks.
+- Note titles and aliases are fetched once on mount; matching runs entirely in the browser. Headings of another note are fetched only when `#` is used.
+- Obsidian-style authoring: `[[` opens a suggestion menu at the cursor (`↑`/`↓`, then `Enter`/`Tab`), `#` lists headings, `|` adds display text, and typing `[[` over selected text links it.
+- Outside brackets, note names are detected as you type (60ms debounce); press **`Tab`** or click to turn one into a wikilink.
 
 ### 4. Database & HTTP Optimizations
 - **SQLite WAL Mode**: Enabled `PRAGMA journal_mode = WAL;`, `PRAGMA synchronous = NORMAL;`, and `PRAGMA temp_store = MEMORY;` in `db.ts` for fast concurrent read/write operations without table locking.
@@ -73,19 +73,22 @@ The application implements multi-tier performance enhancements ensuring fast pag
 │   ├── app/                   # Next.js 14 App Router routes
 │   │   ├── api/               # REST API endpoints (notes, comments, auth, search)
 │   │   ├── characters/        # Character roster synchronized with Guild
-│   │   ├── editor/            # Markdown editor with preview & fuzzy linking
+│   │   ├── editor/            # Markdown editor with preview & wikilink autocomplete
 │   │   ├── notes/[slug]/      # Article viewing, backlinks, and comments
 │   │   ├── rules/             # Four-pillar rules hub & compendium index
 │   │   ├── sessions/          # Chronological session reports & filter
 │   │   └── worlds/[world]/    # Unified campaign world landing pages & maps
-│   ├── components/            # Shared UI components (Navigation, Search, Comments)
+│   ├── components/            # Shared UI components (Navigation, Search, Comments, link menu)
 │   └── lib/
 │       ├── auth.ts            # OIDC authentication & JWT session management
 │       ├── constants.ts       # Known campaign worlds & name formatters
+│       ├── date.ts            # 24h / Europe/Brussels date formatting
 │       ├── db.ts              # SQLite database connection & schema
 │       ├── guild.ts           # Tarragon Guild API client
+│       ├── search.ts          # Full-text search index & ranking
 │       ├── sync.ts            # Bi-directional Guild sync logic
-│       └── vault.ts           # Vault parsing, indexing, caching, and markdown renderer
+│       ├── vault.ts           # Vault parsing, indexing, caching, and markdown renderer
+│       └── wikilink.ts        # Client-side wikilink parsing & note ranking for the editor
 ├── docker-compose.yml         # Container specification
 ├── Dockerfile                 # Standalone multi-stage Next.js Docker build
 └── next.config.mjs            # Next.js production configuration
@@ -109,10 +112,13 @@ DB_PATH=/thor-server/apps/void-player-wiki-app/data/wiki.db
 
 # Authentication / OIDC Configuration
 SESSION_SECRET=your_long_random_session_secret
-OIDC_CLIENT_ID=your_client_id
-OIDC_CLIENT_SECRET=your_client_secret
-OIDC_ISSUER=https://auth.tarragon.be
-NEXT_PUBLIC_APP_URL=http://localhost:3005
+CLERK_ISSUER=https://clerk.tarragon.be
+CLERK_CLIENT_ID=your_client_id
+CLERK_CLIENT_SECRET=your_client_secret
+APP_URL=http://localhost:3005
+
+# Optional: lets scripts upload attachments without a login session
+UPLOAD_API_KEY=your_upload_api_key
 ```
 
 ### Local Development
