@@ -545,6 +545,68 @@ export function getNoteBySlug(slug: string): NoteMetadata | null {
   );
 }
 
+export interface BacklinkItem {
+  title: string;
+  slug: string;
+  category: string;
+  worlds: string[];
+  snippet?: string;
+}
+
+export function getBacklinksForSlugOrTitle(slug: string, title?: string): BacklinkItem[] {
+  const allNotes = getAllNotes();
+  const slugClean = decodeURIComponent(slug).toLowerCase().trim();
+  const targetSlug = slugify(slugClean);
+  const titleClean = title ? decodeURIComponent(title).toLowerCase().trim() : '';
+  const titleSlug = titleClean ? slugify(titleClean) : '';
+
+  const results: BacklinkItem[] = [];
+
+  for (const n of allNotes) {
+    if (n.slug === slugClean || n.slug === targetSlug) continue;
+    const content = n.rawContent || '';
+
+    let matched = false;
+    let snippet = '';
+
+    const linkRegex = /\[\[(.*?)\]\]/g;
+    let match;
+    while ((match = linkRegex.exec(content)) !== null) {
+      const raw = match[1];
+      const target = raw.split('|')[0].trim().replace(/\.md$/i, '');
+      const tSlug = slugify(target);
+      const tLower = target.toLowerCase();
+
+      if (
+        tLower === slugClean ||
+        tSlug === targetSlug ||
+        (titleClean && (tLower === titleClean || tSlug === titleSlug))
+      ) {
+        matched = true;
+        const start = Math.max(0, match.index - 50);
+        const end = Math.min(content.length, match.index + match[0].length + 50);
+        let rawSnippet = content.substring(start, end).replace(/\n+/g, ' ').trim();
+        if (start > 0) rawSnippet = '...' + rawSnippet;
+        if (end < content.length) rawSnippet = rawSnippet + '...';
+        snippet = rawSnippet;
+        break;
+      }
+    }
+
+    if (matched) {
+      results.push({
+        title: n.title,
+        slug: n.slug,
+        category: n.category,
+        worlds: n.worlds || [],
+        snippet,
+      });
+    }
+  }
+
+  return results;
+}
+
 export function getNotesByWorld(world: string): NoteMetadata[] {
   const index = getVaultIndex();
   return index.byWorld.get(world.toLowerCase().trim()) || [];
@@ -729,8 +791,9 @@ export function transformWikilink(raw: string, titleMap: Map<string, string>): s
     return `<a href="/notes/${slug}${anchor}" class="wiki-link text-obsidian-purpleLight hover:underline font-medium">${alias}</a>`;
   }
 
-  // Unresolved link
-  return `<span class="text-zinc-400 border-b border-dotted border-zinc-600 cursor-help" title="Unlinked: ${fullTarget}">${alias}</span>`;
+  // Unresolved link (stub) -> Link to ghost page with stub indicator
+  const stubSlug = slugify(page);
+  return `<a href="/notes/${stubSlug}?stub=true&title=${encodeURIComponent(page)}${anchor}" class="wiki-link-stub text-purple-300/80 hover:text-purple-200 border-b border-dashed border-purple-400/50 hover:border-purple-300 transition-colors inline-flex items-center gap-0.5" title="Stub: '${page}' has not been written yet">${alias}<span class="text-[9px] opacity-60 ml-0.5 select-none" aria-hidden="true">?</span></a>`;
 }
 
 // Obsidian Callout Themes (Strictly zero emojis)

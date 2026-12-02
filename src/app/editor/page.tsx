@@ -34,6 +34,8 @@ import {
   Indent,
   Outdent,
   Table,
+  Undo,
+  Redo,
 } from 'lucide-react';
 import { marked } from 'marked';
 
@@ -56,13 +58,28 @@ interface NoteIndexItem {
   tokens: string[];
 }
 
+interface SuggestionOption {
+  title: string;
+  slug?: string;
+  category?: string;
+  worlds?: string[];
+  isStub?: boolean;
+}
+
 interface LinkSuggestionState {
-  suggestions: NoteIndexItem[];
+  suggestions: SuggestionOption[];
+  selectedIndex: number;
   startIndex: number;
   endIndex: number;
   matchedText: string;
   isBracketMode: boolean;
   field: 'content' | 'abstract' | 'notes';
+}
+
+interface HistorySnapshot {
+  value: string;
+  selectionStart: number;
+  selectionEnd: number;
 }
 
 function isLevenshtein1(s1: string, s2: string): boolean {
@@ -173,6 +190,24 @@ function EditorContent() {
   const [indexedNotes, setIndexedNotes] = useState<NoteIndexItem[]>([]);
   const [linkSuggestion, setLinkSuggestion] = useState<LinkSuggestionState | null>(null);
   const linkCheckTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Undo / Redo History Stacks
+  const undoStackRef = useRef<Record<'content' | 'abstract' | 'notes', HistorySnapshot[]>>({
+    content: [],
+    abstract: [],
+    notes: [],
+  });
+  const redoStackRef = useRef<Record<'content' | 'abstract' | 'notes', HistorySnapshot[]>>({
+    content: [],
+    abstract: [],
+    notes: [],
+  });
+  const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const lastSavedStateRef = useRef<Record<'content' | 'abstract' | 'notes', HistorySnapshot>>({
+    content: { value: '', selectionStart: 0, selectionEnd: 0 },
+    abstract: { value: '', selectionStart: 0, selectionEnd: 0 },
+    notes: { value: '', selectionStart: 0, selectionEnd: 0 },
+  });
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -309,6 +344,20 @@ function EditorContent() {
       } else if (qCat === 'session-report' || qCat === 'session') {
         setArticleType('session');
         setIsExistingSession(true);
+      } else if (qCat === 'location') {
+        setArticleType('location');
+      } else if (qCat === 'npc') {
+        setArticleType('npc');
+      } else if (qCat === 'organization') {
+        setArticleType('organization');
+      } else if (qCat === 'event') {
+        setArticleType('event');
+      } else if (qCat === 'species') {
+        setArticleType('species');
+      } else if (qCat === 'meta' || qCat === 'guide') {
+        setArticleType('meta');
+      } else if (qCat === 'other') {
+        setArticleType('other');
       }
     }
 
@@ -359,28 +408,159 @@ function EditorContent() {
     return textareaRef.current;
   };
 
+  const saveHistorySnapshot = (field: 'content' | 'abstract' | 'notes') => {
+    const ta = field === 'abstract' ? abstractTextareaRef.current : field === 'notes' ? notesTextareaRef.current : textareaRef.current;
+    if (!ta) return;
+    const snapshot: HistorySnapshot = {
+      value: ta.value,
+      selectionStart: ta.selectionStart,
+      selectionEnd: ta.selectionEnd,
+    };
+    const stack = undoStackRef.current[field];
+    if (stack.length === 0 || stack[stack.length - 1].value !== snapshot.value) {
+      stack.push(snapshot);
+      if (stack.length > 80) stack.shift();
+    }
+    redoStackRef.current[field] = [];
+    lastSavedStateRef.current[field] = { ...snapshot };
+  };
+
+  const performUndo = () => {
+    const field = activeFieldRef.current;
+    const ta = field === 'abstract' ? abstractTextareaRef.current : field === 'notes' ? notesTextareaRef.current : textareaRef.current;
+    if (!ta) return;
+    const undoStack = undoStackRef.current[field];
+    if (undoStack.length === 0) return;
+
+    const currentSnapshot: HistorySnapshot = {
+      value: ta.value,
+      selectionStart: ta.selectionStart,
+      selectionEnd: ta.selectionEnd,
+    };
+    redoStackRef.current[field].push(currentSnapshot);
+
+    const prev = undoStack.pop()!;
+    lastSavedStateRef.current[field] = { ...prev };
+
+    if (field === 'abstract') setSessionAbstract(prev.value);
+    else if (field === 'notes') setSessionNotes(prev.value);
+    else setContent(prev.value);
+
+    setLinkSuggestion(null);
+
+    setTimeout(() => {
+      ta.focus();
+      ta.setSelectionRange(prev.selectionStart, prev.selectionEnd);
+    }, 0);
+  };
+
+  const performRedo = () => {
+    const field = activeFieldRef.current;
+    const ta = field === 'abstract' ? abstractTextareaRef.current : field === 'notes' ? notesTextareaRef.current : textareaRef.current;
+    if (!ta) return;
+    const redoStack = redoStackRef.current[field];
+    if (redoStack.length === 0) return;
+
+    const currentSnapshot: HistorySnapshot = {
+      value: ta.value,
+      selectionStart: ta.selectionStart,
+      selectionEnd: ta.selectionEnd,
+    };
+    undoStackRef.current[field].push(currentSnapshot);
+
+    const next = redoStack.pop()!;
+    lastSavedStateRef.current[field] = { ...next };
+
+    if (field === 'abstract') setSessionAbstract(next.value);
+    else if (field === 'notes') setSessionNotes(next.value);
+    else setContent(next.value);
+
+    setLinkSuggestion(null);
+
+    setTimeout(() => {
+      ta.focus();
+      ta.setSelectionRange(next.selectionStart, next.selectionEnd);
+    }, 0);
+  };
+
+  const handleTypingChange = (e: React.ChangeEvent<HTMLTextAreaElement>, field: 'content' | 'abstract' | 'notes') => {
+    const newVal = e.target.value;
+    const selStart = e.target.selectionStart;
+    const selEnd = e.target.selectionEnd;
+
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    const prevSaved = lastSavedStateRef.current[field];
+    if (!prevSaved.value || Math.abs(newVal.length - prevSaved.value.length) > 8 || newVal.endsWith('\n') || newVal.endsWith(' ')) {
+      const stack = undoStackRef.current[field];
+      if (stack.length === 0 || stack[stack.length - 1].value !== prevSaved.value) {
+        if (prevSaved.value) stack.push({ ...prevSaved });
+        if (stack.length > 80) stack.shift();
+      }
+      redoStackRef.current[field] = [];
+      lastSavedStateRef.current[field] = { value: newVal, selectionStart: selStart, selectionEnd: selEnd };
+    } else {
+      typingTimeoutRef.current = setTimeout(() => {
+        const stack = undoStackRef.current[field];
+        if (stack.length === 0 || stack[stack.length - 1].value !== prevSaved.value) {
+          if (prevSaved.value) stack.push({ ...prevSaved });
+          if (stack.length > 80) stack.shift();
+        }
+        lastSavedStateRef.current[field] = { value: newVal, selectionStart: selStart, selectionEnd: selEnd };
+      }, 500);
+    }
+
+    if (field === 'abstract') setSessionAbstract(newVal);
+    else if (field === 'notes') setSessionNotes(newVal);
+    else setContent(newVal);
+
+    triggerFuzzyLinkCheck(newVal, selStart, field);
+  };
+
   const insertText = (before: string, after: string = '') => {
     const ta = getActiveTextarea();
     if (!ta) return;
+    saveHistorySnapshot(activeFieldRef.current);
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
     const selected = ta.value.substring(start, end);
     const replacement = before + selected + after;
     const newContent = ta.value.substring(0, start) + replacement + ta.value.substring(end);
 
-    if (articleType === 'session') {
-      if (activeFieldRef.current === 'abstract') {
-        setSessionAbstract(newContent);
-      } else {
-        setSessionNotes(newContent);
-      }
-    } else {
-      setContent(newContent);
-    }
+    updateActiveContent(newContent);
 
     setTimeout(() => {
       ta.focus();
       ta.setSelectionRange(start + before.length, start + before.length + selected.length);
+    }, 0);
+  };
+
+  const toggleWrap = (prefix: string, suffix: string = prefix) => {
+    const ta = getActiveTextarea();
+    if (!ta) return;
+    saveHistorySnapshot(activeFieldRef.current);
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const val = ta.value;
+    const selected = val.substring(start, end);
+
+    const beforeSelection = val.substring(start - prefix.length, start);
+    const afterSelection = val.substring(end, end + suffix.length);
+    if (beforeSelection === prefix && afterSelection === suffix) {
+      const newContent = val.substring(0, start - prefix.length) + selected + val.substring(end + suffix.length);
+      updateActiveContent(newContent);
+      setTimeout(() => {
+        ta.focus();
+        ta.setSelectionRange(start - prefix.length, end - prefix.length);
+      }, 0);
+      return;
+    }
+
+    const replacement = prefix + selected + suffix;
+    const newContent = val.substring(0, start) + replacement + val.substring(end);
+    updateActiveContent(newContent);
+    setTimeout(() => {
+      ta.focus();
+      ta.setSelectionRange(start + prefix.length, start + prefix.length + selected.length);
     }, 0);
   };
 
@@ -396,31 +576,44 @@ function EditorContent() {
     }
   };
 
-  const applyLinkSuggestion = (selectedNote: { title: string; slug: string }) => {
+  const applyLinkSuggestion = (selected: SuggestionOption) => {
     if (!linkSuggestion) return;
     const ta = getActiveTextarea();
     if (!ta) return;
+
+    saveHistorySnapshot(activeFieldRef.current);
 
     const val = ta.value;
     const { startIndex, endIndex, matchedText, isBracketMode } = linkSuggestion;
 
     let linkStr = '';
     if (isBracketMode) {
-      linkStr = `[[${selectedNote.title}]]`;
+      const hasClosing = val.slice(endIndex, endIndex + 2) === ']]';
+      linkStr = `[[${selected.title}]]`;
+      const replaceEnd = hasClosing ? endIndex + 2 : endIndex;
+      const newContent = val.substring(0, startIndex) + linkStr + val.substring(replaceEnd);
+      updateActiveContent(newContent);
+      setLinkSuggestion(null);
+
+      setTimeout(() => {
+        ta.focus();
+        const newCursor = startIndex + linkStr.length;
+        ta.setSelectionRange(newCursor, newCursor);
+      }, 0);
+      return;
     } else {
-      const isExact = matchedText.toLowerCase() === selectedNote.title.toLowerCase();
-      linkStr = isExact ? `[[${selectedNote.title}]]` : `[[${selectedNote.title}|${matchedText}]]`;
+      const isExact = matchedText.toLowerCase() === selected.title.toLowerCase();
+      linkStr = isExact ? `[[${selected.title}]]` : `[[${selected.title}|${matchedText}]]`;
+      const newContent = val.substring(0, startIndex) + linkStr + val.substring(endIndex);
+      updateActiveContent(newContent);
+      setLinkSuggestion(null);
+
+      setTimeout(() => {
+        ta.focus();
+        const newCursor = startIndex + linkStr.length;
+        ta.setSelectionRange(newCursor, newCursor);
+      }, 0);
     }
-
-    const newContent = val.substring(0, startIndex) + linkStr + val.substring(endIndex);
-    updateActiveContent(newContent);
-    setLinkSuggestion(null);
-
-    setTimeout(() => {
-      ta.focus();
-      const newCursor = startIndex + linkStr.length;
-      ta.setSelectionRange(newCursor, newCursor);
-    }, 0);
   };
 
   const runLinkCheck = (text: string, cursorPos: number, field: 'content' | 'abstract' | 'notes') => {
@@ -439,7 +632,7 @@ function EditorContent() {
         const bracketContent = textBefore.slice(lastOpenBracket + 2);
         if (!bracketContent.includes('\n')) {
           const query = bracketContent.trim().toLowerCase();
-          const matches = indexedNotes
+          const matches: SuggestionOption[] = indexedNotes
             .map(n => {
               if (!query) return { note: n, score: 50 };
               const cleanT = n.cleanTitle;
@@ -452,11 +645,29 @@ function EditorContent() {
             })
             .filter(m => m.score > 0)
             .sort((a, b) => b.score - a.score || a.note.title.localeCompare(b.note.title))
-            .map(m => m.note);
+            .map(m => ({
+              title: m.note.title,
+              slug: m.note.slug,
+              category: m.note.category,
+              worlds: m.note.worlds,
+              isStub: false,
+            }));
 
-          if (matches.length > 0) {
+          const suggestions: SuggestionOption[] = matches.slice(0, 5);
+
+          // If query is non-empty and doesn't exactly match an existing note, offer stub creation option!
+          if (query && !matches.some(m => m.title.toLowerCase() === query)) {
+            suggestions.push({
+              title: bracketContent.trim(),
+              category: 'stub',
+              isStub: true,
+            });
+          }
+
+          if (suggestions.length > 0) {
             setLinkSuggestion({
-              suggestions: matches.slice(0, 4),
+              suggestions,
+              selectedIndex: 0,
               startIndex: lastOpenBracket,
               endIndex: cursorPos,
               matchedText: bracketContent,
@@ -490,6 +701,13 @@ function EditorContent() {
 
     const lastNewline = textBefore.lastIndexOf('\n');
     const lineBefore = lastNewline !== -1 ? textBefore.slice(lastNewline + 1) : textBefore;
+
+    // IMPORTANT: Inside a markdown table line, NEVER trigger plain-text fuzzy suggestions!
+    // This prevents table typing from popping up unwanted link suggestions that hijack Tab.
+    if (isTableLine(lineBefore)) {
+      setLinkSuggestion(null);
+      return;
+    }
 
     const openBracketsInLine = (lineBefore.match(/\[\[/g) || []).length;
     const closeBracketsInLine = (lineBefore.match(/\]\]/g) || []).length;
@@ -561,7 +779,14 @@ function EditorContent() {
       const uniqueNotes = Array.from(new Set(bestMatches.map(m => m.note))).slice(0, 4);
 
       setLinkSuggestion({
-        suggestions: uniqueNotes,
+        suggestions: uniqueNotes.map(n => ({
+          title: n.title,
+          slug: n.slug,
+          category: n.category,
+          worlds: n.worlds,
+          isStub: false,
+        })),
+        selectedIndex: 0,
         startIndex: topMatch.startOffset,
         endIndex: topMatch.startOffset + topMatch.candidate.length,
         matchedText: topMatch.candidate,
@@ -587,6 +812,7 @@ function EditorContent() {
   const insertUnnumberedList = () => {
     const ta = getActiveTextarea();
     if (!ta) return;
+    saveHistorySnapshot(activeFieldRef.current);
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
     const val = ta.value;
@@ -630,6 +856,7 @@ function EditorContent() {
   const indentLines = () => {
     const ta = getActiveTextarea();
     if (!ta) return;
+    saveHistorySnapshot(activeFieldRef.current);
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
     const val = ta.value;
@@ -657,6 +884,7 @@ function EditorContent() {
   const outdentLines = () => {
     const ta = getActiveTextarea();
     if (!ta) return;
+    saveHistorySnapshot(activeFieldRef.current);
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
     const val = ta.value;
@@ -710,34 +938,175 @@ function EditorContent() {
     insertText(starterTable);
   };
 
+  // Tokenize table line into cells, safely preserving [[Target|Alias]], `code`, and escaped pipes \|
+  const splitTableCells = (line: string): string[] => {
+    let trimmed = line.trim();
+    if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+
+    const cells: string[] = [];
+    let currentCell = '';
+    let inDoubleBracket = false;
+    let inCodeSpan = false;
+    let isEscaped = false;
+
+    for (let i = 0; i < trimmed.length; i++) {
+      const char = trimmed[i];
+      const nextChar = trimmed[i + 1];
+
+      if (isEscaped) {
+        currentCell += char;
+        isEscaped = false;
+        continue;
+      }
+
+      if (char === '\\') {
+        currentCell += char;
+        isEscaped = true;
+        continue;
+      }
+
+      if (!inCodeSpan && char === '[' && nextChar === '[') {
+        inDoubleBracket = true;
+        currentCell += '[[';
+        i++;
+        continue;
+      }
+
+      if (inDoubleBracket && char === ']' && nextChar === ']') {
+        inDoubleBracket = false;
+        currentCell += ']]';
+        i++;
+        continue;
+      }
+
+      if (!inDoubleBracket && char === '`') {
+        inCodeSpan = !inCodeSpan;
+        currentCell += char;
+        continue;
+      }
+
+      if (char === '|' && !inDoubleBracket && !inCodeSpan) {
+        cells.push(currentCell.trim());
+        currentCell = '';
+        continue;
+      }
+
+      currentCell += char;
+    }
+    cells.push(currentCell.trim());
+    return cells;
+  };
+
   // Helper to detect if a line is part of a markdown table
   const isTableLine = (line: string): boolean => {
     const trimmed = line.trim();
     return trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length >= 2;
   };
 
-  // Parse and reformat a markdown table block to cleanly auto-adjust column widths
+  // Find column index at offset in line, ignoring delimiter pipes inside [[...]] or code
+  const getCellIndexAtOffset = (line: string, offsetInLine: number): number => {
+    let inDoubleBracket = false;
+    let inCodeSpan = false;
+    let isEscaped = false;
+    let pipeCount = 0;
+
+    const len = Math.min(offsetInLine, line.length);
+    for (let i = 0; i < len; i++) {
+      const char = line[i];
+      const nextChar = line[i + 1];
+
+      if (isEscaped) {
+        isEscaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        isEscaped = true;
+        continue;
+      }
+      if (!inCodeSpan && char === '[' && nextChar === '[') {
+        inDoubleBracket = true;
+        i++;
+        continue;
+      }
+      if (inDoubleBracket && char === ']' && nextChar === ']') {
+        inDoubleBracket = false;
+        i++;
+        continue;
+      }
+      if (!inDoubleBracket && char === '`') {
+        inCodeSpan = !inCodeSpan;
+        continue;
+      }
+      if (char === '|' && !inDoubleBracket && !inCodeSpan) {
+        pipeCount++;
+      }
+    }
+    return Math.max(0, pipeCount - 1);
+  };
+
+  // Find character start and end of targetCol in a formatted table line
+  const getCellRange = (line: string, targetCol: number): { start: number; end: number } => {
+    let inDoubleBracket = false;
+    let inCodeSpan = false;
+    let isEscaped = false;
+    let pipeCount = 0;
+    let start = -1;
+    let end = -1;
+
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i];
+      const nextChar = line[i + 1];
+
+      if (isEscaped) {
+        isEscaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        isEscaped = true;
+        continue;
+      }
+      if (!inCodeSpan && char === '[' && nextChar === '[') {
+        inDoubleBracket = true;
+        i++;
+        continue;
+      }
+      if (inDoubleBracket && char === ']' && nextChar === ']') {
+        inDoubleBracket = false;
+        i++;
+        continue;
+      }
+      if (!inDoubleBracket && char === '`') {
+        inCodeSpan = !inCodeSpan;
+        continue;
+      }
+      if (char === '|' && !inDoubleBracket && !inCodeSpan) {
+        pipeCount++;
+        if (pipeCount === targetCol + 1) {
+          start = i + 2; // after '| '
+        } else if (pipeCount === targetCol + 2) {
+          end = i - 1; // before ' |'
+          break;
+        }
+      }
+    }
+
+    if (start !== -1 && end === -1) end = Math.max(start, line.length - 1);
+    return { start, end };
+  };
+
+  // Parse and reformat a markdown table block to cleanly auto-adjust column widths without breaking aliased links
   const formatTableBlock = (tableLines: string[]): string[] => {
     if (tableLines.length === 0) return tableLines;
 
-    // Split each line into cells
-    const parsedRows: string[][] = tableLines.map(line => {
-      const trimmed = line.trim();
-      // Remove leading and trailing pipes
-      const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '');
-      return inner.split('|').map(cell => cell.trim());
-    });
-
-    // Determine max columns
+    const parsedRows: string[][] = tableLines.map(line => splitTableCells(line));
     const maxCols = Math.max(...parsedRows.map(r => r.length), 1);
 
-    // Compute max width for each column
     const colWidths: number[] = [];
     for (let c = 0; c < maxCols; c++) {
-      let maxW = 3; // minimum width
+      let maxW = 3;
       parsedRows.forEach((row, rIdx) => {
-        // Skip separator row when calculating text width
-        if (rIdx === 1 && /^[-:\s]+$/.test(row[c] || '')) {
+        if (rIdx === 1 && row.every(cell => /^[-:\s]*$/.test(cell))) {
           return;
         }
         const cellLen = (row[c] || '').length;
@@ -746,13 +1115,11 @@ function EditorContent() {
       colWidths.push(maxW);
     }
 
-    // Reconstruct padded lines
     return parsedRows.map((row, rIdx) => {
-      const isSep = rIdx === 1;
+      const isSep = rIdx === 1 && row.every(cell => /^[-:\s]*$/.test(cell));
       const paddedCells = colWidths.map((w, c) => {
         const val = row[c] || '';
         if (isSep) {
-          // Check alignment colons
           const leftColon = val.startsWith(':');
           const rightColon = val.endsWith(':');
           if (leftColon && rightColon) {
@@ -770,31 +1137,88 @@ function EditorContent() {
     });
   };
 
-  // Keyboard handler for Obsidian-like lists & tables:
-  // - Enter on list: Continue list item at same indentation level; if item is empty, terminate list item
-  // - Tab / Shift+Tab on list: Indent / outdent
-  // - Tab on table cell: Jump to next cell, auto-format table, create new row if at bottom-right
-  // - Shift+Tab on table cell: Jump to previous cell, auto-format table
-  // - Enter on table cell: Jump to cell directly below in next row (or append new row if at bottom)
+  const parseMarkdownForPreview = (raw: string): string => {
+    // Replace [[Target|Alias]] with Alias (and [[Target]] with Target) so marked doesn't misparse table pipes
+    const sanitized = raw.replace(/\[\[(.*?)\]\]/g, (_, inner) => {
+      const parts = inner.split('|');
+      const target = parts[0].trim();
+      const alias = parts.length > 1 ? parts.slice(1).join('|').trim() : target;
+      return `<span class="text-obsidian-purpleLight font-medium">${alias}</span>`;
+    });
+    return marked.parse(sanitized) as string;
+  };
+
+  // Keyboard handler for shortcuts, autocomplete, lists & tables:
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const ta = e.currentTarget;
     const { selectionStart, selectionEnd, value } = ta;
 
-    // Handle Link Suggestion Keyboard Shortcuts
-    if (linkSuggestion && linkSuggestion.suggestions.length > 0) {
-      if (e.key === 'Tab') {
+    // 1. Global Editor Shortcuts (Ctrl/Cmd)
+    if (e.ctrlKey || e.metaKey) {
+      const keyLower = e.key.toLowerCase();
+      if (keyLower === 's') {
         e.preventDefault();
-        applyLinkSuggestion(linkSuggestion.suggestions[0]);
+        handleSave();
         return;
       }
-      if (e.key === 'Enter' && linkSuggestion.isBracketMode) {
+      if (keyLower === 'z') {
         e.preventDefault();
-        applyLinkSuggestion(linkSuggestion.suggestions[0]);
+        if (e.shiftKey) {
+          performRedo();
+        } else {
+          performUndo();
+        }
         return;
       }
-      if (e.key === 'Escape') {
+      if (keyLower === 'y') {
         e.preventDefault();
-        setLinkSuggestion(null);
+        performRedo();
+        return;
+      }
+      if (keyLower === 'b') {
+        e.preventDefault();
+        toggleWrap('**', '**');
+        return;
+      }
+      if (keyLower === 'i') {
+        e.preventDefault();
+        toggleWrap('*', '*');
+        return;
+      }
+      if (keyLower === 'k') {
+        e.preventDefault();
+        openWikilinkModal();
+        return;
+      }
+      if (keyLower === 't' && (e.shiftKey || e.altKey)) {
+        e.preventDefault();
+        insertMarkdownTable();
+        return;
+      }
+    }
+
+    // 2. Bracket Auto-Pairing: Typing '[' immediately after '[' inserts ']]'
+    if (e.key === '[' && !e.ctrlKey && !e.metaKey && !e.altKey && selectionStart === selectionEnd) {
+      if (selectionStart > 0 && value[selectionStart - 1] === '[') {
+        e.preventDefault();
+        saveHistorySnapshot(activeFieldRef.current);
+        const newContent = value.substring(0, selectionStart) + '[]]';
+        updateActiveContent(newContent);
+        setTimeout(() => {
+          ta.focus();
+          const newPos = selectionStart + 1; // positioned between [[ and ]]
+          ta.setSelectionRange(newPos, newPos);
+          triggerFuzzyLinkCheck(newContent, newPos, activeFieldRef.current);
+        }, 0);
+        return;
+      }
+    }
+
+    // Skip over closing bracket if typed
+    if (e.key === ']' && !e.ctrlKey && !e.metaKey && !e.altKey && selectionStart === selectionEnd) {
+      if (value[selectionStart] === ']') {
+        e.preventDefault();
+        ta.setSelectionRange(selectionStart + 1, selectionStart + 1);
         return;
       }
     }
@@ -804,8 +1228,54 @@ function EditorContent() {
     let lineEnd = value.indexOf('\n', selectionEnd);
     if (lineEnd === -1) lineEnd = value.length;
     const currentLine = value.substring(lineStart, lineEnd);
+    const onTableLine = isTableLine(currentLine);
 
-    if (isTableLine(currentLine)) {
+    // 3. Handle Link Suggestion Keyboard Shortcuts
+    if (linkSuggestion && linkSuggestion.suggestions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setLinkSuggestion(prev =>
+          prev ? { ...prev, selectedIndex: (prev.selectedIndex + 1) % prev.suggestions.length } : null
+        );
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setLinkSuggestion(prev =>
+          prev ? { ...prev, selectedIndex: (prev.selectedIndex - 1 + prev.suggestions.length) % prev.suggestions.length } : null
+        );
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setLinkSuggestion(null);
+        return;
+      }
+
+      if (linkSuggestion.isBracketMode) {
+        if (e.key === 'Tab' || e.key === 'Enter') {
+          e.preventDefault();
+          const chosen = linkSuggestion.suggestions[linkSuggestion.selectedIndex] || linkSuggestion.suggestions[0];
+          applyLinkSuggestion(chosen);
+          return;
+        }
+      } else {
+        // Plain text suggestion:
+        // Inside a table, NEVER let plain text suggestions intercept Tab!
+        if (onTableLine && e.key === 'Tab') {
+          setLinkSuggestion(null);
+          // fall through to table tab navigation!
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          const chosen = linkSuggestion.suggestions[linkSuggestion.selectedIndex] || linkSuggestion.suggestions[0];
+          applyLinkSuggestion(chosen);
+          return;
+        }
+      }
+    }
+
+    // 4. Markdown Table Navigation & Auto-Formatting
+    if (onTableLine) {
       // Find full contiguous table bounds
       let tableBlockStart = lineStart;
       while (tableBlockStart > 0) {
@@ -836,13 +1306,12 @@ function EditorContent() {
       // Table Navigation with Tab and Shift+Tab
       if (e.key === 'Tab') {
         e.preventDefault();
+        saveHistorySnapshot(activeFieldRef.current);
+        setLinkSuggestion(null);
+
         const formattedLines = formatTableBlock(originalLines);
         const rowIdxInTable = value.substring(tableBlockStart, lineStart).split('\n').length - 1;
-
-        // Count cell index on current line before selectionStart
-        const textBeforeInLine = value.substring(lineStart, selectionStart);
-        const pipesBefore = (textBeforeInLine.match(/\|/g) || []).length;
-        const currentCellIdx = Math.max(0, pipesBefore - 1);
+        const currentCellIdx = getCellIndexAtOffset(currentLine, selectionStart - lineStart);
 
         let targetRow = rowIdxInTable;
         let targetCol = currentCellIdx;
@@ -854,13 +1323,13 @@ function EditorContent() {
           } else if (targetRow > 0) {
             targetRow--;
             if (targetRow === 1) targetRow = 0; // skip separator row
-            const targetLineCols = (formattedLines[targetRow].match(/\|/g) || []).length - 1;
-            targetCol = Math.max(0, targetLineCols - 1);
+            const targetCells = splitTableCells(formattedLines[targetRow]);
+            targetCol = Math.max(0, targetCells.length - 1);
           }
         } else {
           // Move to next cell
-          const curLineCols = (formattedLines[targetRow].match(/\|/g) || []).length - 1;
-          if (targetCol + 1 < curLineCols) {
+          const curCells = splitTableCells(formattedLines[targetRow]);
+          if (targetCol + 1 < curCells.length) {
             targetCol++;
           } else {
             // Move to next row
@@ -870,7 +1339,7 @@ function EditorContent() {
 
             // If we reached past the end of the table, create a new row!
             if (targetRow >= formattedLines.length) {
-              const numCols = (formattedLines[0].match(/\|/g) || []).length - 1;
+              const numCols = Math.max(1, splitTableCells(formattedLines[0]).length);
               const emptyCells = Array(numCols).fill('   ');
               formattedLines.push(`| ${emptyCells.join(' | ')} |`);
             }
@@ -883,26 +1352,17 @@ function EditorContent() {
 
         setTimeout(() => {
           ta.focus();
-          // Calculate character position of target cell in formatted table
           let cursorOffset = tableBlockStart;
           for (let r = 0; r < targetRow; r++) {
             cursorOffset += formattedLines[r].length + 1; // +1 for \n
           }
-          // Find the pipe for targetCol
           const targetLineStr = formattedLines[targetRow];
-          let pipeCount = 0;
-          let cellStartPos = 0;
-          for (let i = 0; i < targetLineStr.length; i++) {
-            if (targetLineStr[i] === '|') {
-              pipeCount++;
-              if (pipeCount === targetCol + 1) {
-                cellStartPos = i + 2; // after "| "
-                break;
-              }
-            }
+          const cellRange = getCellRange(targetLineStr, targetCol);
+          if (cellRange.start !== -1) {
+            const finalStart = cursorOffset + cellRange.start;
+            const finalEnd = cellRange.end !== -1 ? cursorOffset + cellRange.end : finalStart;
+            ta.setSelectionRange(finalStart, finalEnd);
           }
-          const finalPos = cursorOffset + cellStartPos;
-          ta.setSelectionRange(finalPos, finalPos);
         }, 0);
         return;
       }
@@ -910,18 +1370,18 @@ function EditorContent() {
       // Table Navigation with Enter: move to cell below or add new row
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
+        saveHistorySnapshot(activeFieldRef.current);
+        setLinkSuggestion(null);
+
         const formattedLines = formatTableBlock(originalLines);
         const rowIdxInTable = value.substring(tableBlockStart, lineStart).split('\n').length - 1;
-
-        const textBeforeInLine = value.substring(lineStart, selectionStart);
-        const pipesBefore = (textBeforeInLine.match(/\|/g) || []).length;
-        const currentCellIdx = Math.max(0, pipesBefore - 1);
+        const currentCellIdx = getCellIndexAtOffset(currentLine, selectionStart - lineStart);
 
         let targetRow = rowIdxInTable + 1;
         if (targetRow === 1) targetRow = 2; // skip separator row
 
         if (targetRow >= formattedLines.length) {
-          const numCols = (formattedLines[0].match(/\|/g) || []).length - 1;
+          const numCols = Math.max(1, splitTableCells(formattedLines[0]).length);
           const emptyCells = Array(numCols).fill('   ');
           formattedLines.push(`| ${emptyCells.join(' | ')} |`);
         }
@@ -937,19 +1397,12 @@ function EditorContent() {
             cursorOffset += formattedLines[r].length + 1;
           }
           const targetLineStr = formattedLines[targetRow];
-          let pipeCount = 0;
-          let cellStartPos = 0;
-          for (let i = 0; i < targetLineStr.length; i++) {
-            if (targetLineStr[i] === '|') {
-              pipeCount++;
-              if (pipeCount === currentCellIdx + 1) {
-                cellStartPos = i + 2;
-                break;
-              }
-            }
+          const cellRange = getCellRange(targetLineStr, currentCellIdx);
+          if (cellRange.start !== -1) {
+            const finalStart = cursorOffset + cellRange.start;
+            const finalEnd = cellRange.end !== -1 ? cursorOffset + cellRange.end : finalStart;
+            ta.setSelectionRange(finalStart, finalEnd);
           }
-          const finalPos = cursorOffset + cellStartPos;
-          ta.setSelectionRange(finalPos, finalPos);
         }, 0);
         return;
       }
@@ -1144,6 +1597,7 @@ function EditorContent() {
   };
 
   const insertWikilink = (title: string, alias?: string) => {
+    saveHistorySnapshot(activeFieldRef.current);
     const ta = getActiveTextarea();
     const cleanTitle = title.trim();
     const cleanAlias = (alias || wikilinkCustomAlias || '').trim();
@@ -2031,8 +2485,27 @@ function EditorContent() {
           <div className="flex flex-wrap items-center gap-1.5 p-2 bg-obsidian-surface border border-obsidian-border rounded-lg text-xs text-obsidian-textMuted">
             <button
               type="button"
+              onClick={performUndo}
+              className="p-1.5 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border text-obsidian-textMuted transition-colors"
+              title="Undo (Ctrl+Z / Cmd+Z)"
+            >
+              <Undo className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={performRedo}
+              className="p-1.5 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border text-obsidian-textMuted transition-colors"
+              title="Redo (Ctrl+Y / Cmd+Shift+Z)"
+            >
+              <Redo className="w-3.5 h-3.5" />
+            </button>
+
+            <div className="h-4 w-px bg-obsidian-border mx-1" />
+
+            <button
+              type="button"
               onClick={() => insertText('## ')}
-              className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border"
+              className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border font-semibold"
               title="Heading 2"
             >
               H2
@@ -2040,24 +2513,24 @@ function EditorContent() {
             <button
               type="button"
               onClick={() => insertText('### ')}
-              className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border"
+              className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border font-semibold"
               title="Heading 3"
             >
               H3
             </button>
             <button
               type="button"
-              onClick={() => insertText('**', '**')}
-              className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border font-bold"
-              title="Bold"
+              onClick={() => toggleWrap('**', '**')}
+              className="px-2.5 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border font-bold text-obsidian-purpleLight"
+              title="Bold (Ctrl+B / Cmd+B)"
             >
               B
             </button>
             <button
               type="button"
-              onClick={() => insertText('*', '*')}
-              className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border italic"
-              title="Italic"
+              onClick={() => toggleWrap('*', '*')}
+              className="px-2.5 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border italic"
+              title="Italic (Ctrl+I / Cmd+I)"
             >
               I
             </button>
@@ -2065,7 +2538,7 @@ function EditorContent() {
               type="button"
               onClick={insertUnnumberedList}
               className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border flex items-center space-x-1"
-              title="Bullet List (Ctrl/Cmd+Enter / Tab)"
+              title="Bullet List"
             >
               <List className="w-3.5 h-3.5 text-obsidian-purpleLight" />
               <span>List</span>
@@ -2090,7 +2563,7 @@ function EditorContent() {
               type="button"
               onClick={insertMarkdownTable}
               className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border flex items-center space-x-1"
-              title="Insert Markdown Table (Tab/Enter to navigate & auto-format)"
+              title="Insert Markdown Table (Alt+Shift+T / Tab in cell)"
             >
               <Table className="w-3.5 h-3.5 text-obsidian-purpleLight" />
               <span>Table</span>
@@ -2100,7 +2573,7 @@ function EditorContent() {
               type="button"
               onClick={openWikilinkModal}
               className="px-2 py-1 bg-obsidian-card hover:bg-obsidian-hover hover:text-white rounded border border-obsidian-border flex items-center space-x-1"
-              title="Search & Link Article"
+              title="Search & Link Article (Ctrl+K / Cmd+K)"
             >
               <LinkIcon className="w-3 h-3 text-obsidian-purpleLight" />
               <span>Wikilink</span>
@@ -2157,7 +2630,7 @@ function EditorContent() {
                   {sessionAbstract.trim() ? (
                     <div
                       className="prose max-w-none text-blue-100/90 leading-relaxed font-sans text-sm"
-                      dangerouslySetInnerHTML={{ __html: marked.parse(sessionAbstract) as string }}
+                      dangerouslySetInnerHTML={{ __html: parseMarkdownForPreview(sessionAbstract) }}
                     />
                   ) : (
                     <p className="text-xs text-blue-300/60 italic">No abstract entered yet.</p>
@@ -2174,7 +2647,7 @@ function EditorContent() {
                     {sessionNotes.trim() ? (
                       <div
                         className="prose max-w-none text-zinc-300 leading-relaxed font-sans"
-                        dangerouslySetInnerHTML={{ __html: marked.parse(sessionNotes) as string }}
+                        dangerouslySetInnerHTML={{ __html: parseMarkdownForPreview(sessionNotes) }}
                       />
                     ) : (
                       <p className="text-xs text-obsidian-textFaint italic">No session notes entered yet.</p>
@@ -2184,7 +2657,7 @@ function EditorContent() {
               </div>
             ) : (
               <div className="prose max-w-none text-zinc-300 leading-relaxed font-sans">
-                <div dangerouslySetInnerHTML={{ __html: marked.parse(content) as string }} />
+                <div dangerouslySetInnerHTML={{ __html: parseMarkdownForPreview(content) }} />
               </div>
             )}
           </div>
@@ -2205,13 +2678,10 @@ function EditorContent() {
                 <textarea
                   ref={abstractTextareaRef}
                   value={sessionAbstract}
-                  onChange={e => {
-                    setSessionAbstract(e.target.value);
-                    triggerFuzzyLinkCheck(e.target.value, e.target.selectionStart, 'abstract');
-                  }}
+                  onChange={e => handleTypingChange(e, 'abstract')}
                   onClick={e => triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'abstract')}
                   onKeyUp={e => {
-                    if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter') {
+                    if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
                       triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'abstract');
                     }
                   }}
@@ -2249,13 +2719,10 @@ function EditorContent() {
                 <textarea
                   ref={notesTextareaRef}
                   value={sessionNotes}
-                  onChange={e => {
-                    setSessionNotes(e.target.value);
-                    triggerFuzzyLinkCheck(e.target.value, e.target.selectionStart, 'notes');
-                  }}
+                  onChange={e => handleTypingChange(e, 'notes')}
                   onClick={e => triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'notes')}
                   onKeyUp={e => {
-                    if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter') {
+                    if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
                       triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'notes');
                     }
                   }}
@@ -2283,13 +2750,10 @@ function EditorContent() {
             <textarea
               ref={textareaRef}
               value={content}
-              onChange={e => {
-                setContent(e.target.value);
-                triggerFuzzyLinkCheck(e.target.value, e.target.selectionStart, 'content');
-              }}
+              onChange={e => handleTypingChange(e, 'content')}
               onClick={e => triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'content')}
               onKeyUp={e => {
-                if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter') {
+                if (e.key !== 'Tab' && e.key !== 'Escape' && e.key !== 'Enter' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
                   triggerFuzzyLinkCheck((e.target as HTMLTextAreaElement).value, (e.target as HTMLTextAreaElement).selectionStart, 'content');
                 }
               }}
@@ -2592,56 +3056,84 @@ function LinkSuggestionBox({
   onDismiss,
 }: {
   suggestion: LinkSuggestionState;
-  onApply: (note: NoteIndexItem) => void;
+  onApply: (item: SuggestionOption) => void;
   onDismiss: () => void;
 }) {
   return (
     <div
-      className="absolute right-3.5 bottom-3.5 z-30 max-w-[92%] sm:max-w-lg flex flex-wrap items-center gap-1.5 p-2 bg-obsidian-surface/95 backdrop-blur-md border border-obsidian-purpleBorder rounded-xl shadow-2xl animate-in fade-in slide-in-from-bottom-2 duration-150 select-none"
+      className="absolute left-4 right-4 sm:left-auto sm:right-6 bottom-4 z-40 max-w-full sm:max-w-xl bg-obsidian-surface/98 backdrop-blur-md border border-obsidian-purpleBorder rounded-xl shadow-2xl p-2.5 space-y-2 select-none animate-in fade-in slide-in-from-bottom-2 duration-150"
       onMouseDown={e => e.stopPropagation()}
     >
-      <div className="flex items-center space-x-1.5 text-xs text-obsidian-purpleLight font-semibold pr-1">
-        <Sparkles className="w-3.5 h-3.5 text-obsidian-purpleLight animate-pulse" />
-        <span className="hidden sm:inline">Link:</span>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1.5 max-w-full">
-        {suggestion.suggestions.slice(0, 3).map((n, idx) => (
+      <div className="flex items-center justify-between text-xs text-obsidian-textMuted border-b border-obsidian-borderSubtle pb-1.5 px-1">
+        <div className="flex items-center space-x-1.5 font-semibold text-obsidian-purpleLight">
+          <Sparkles className="w-3.5 h-3.5 text-obsidian-purpleLight animate-pulse" />
+          <span>{suggestion.isBracketMode ? 'Link Suggestions' : 'Quick Link'}</span>
+        </div>
+        <div className="flex items-center space-x-2 text-[10px] text-obsidian-textFaint font-mono">
+          <span>↑↓ Navigate</span>
+          <span>·</span>
+          <span>Tab / ↵ Select</span>
+          <span>·</span>
+          <span>Esc Dismiss</span>
           <button
-            key={n.slug}
             type="button"
             onMouseDown={e => {
               e.preventDefault();
-              onApply(n);
+              onDismiss();
             }}
-            className={`px-2.5 py-1 rounded-lg text-xs font-mono font-medium transition-all flex items-center space-x-1.5 cursor-pointer shadow-sm ${
-              idx === 0
-                ? 'bg-obsidian-purple text-white hover:bg-obsidian-purpleHover border border-purple-400/40 ring-1 ring-purple-500/30'
-                : 'bg-obsidian-card hover:bg-obsidian-hover text-zinc-300 hover:text-white border border-obsidian-border'
-            }`}
-            title={`Click or press Tab to link [[${n.title}]]`}
+            className="p-0.5 rounded hover:text-white transition-colors ml-1 cursor-pointer"
+            title="Dismiss (Esc)"
           >
-            <span>[[{n.title}]]</span>
-            {idx === 0 && (
-              <span className="text-[10px] px-1 py-0.2 rounded bg-black/40 text-purple-200 font-sans font-normal border border-purple-300/30">
-                Tab
-              </span>
-            )}
+            <X className="w-3 h-3" />
           </button>
-        ))}
+        </div>
       </div>
 
-      <button
-        type="button"
-        onMouseDown={e => {
-          e.preventDefault();
-          onDismiss();
-        }}
-        className="p-1 rounded-md text-obsidian-textFaint hover:text-white hover:bg-obsidian-card transition-colors ml-auto cursor-pointer"
-        title="Dismiss (Esc)"
-      >
-        <X className="w-3.5 h-3.5" />
-      </button>
+      <div className="flex flex-wrap items-center gap-1.5 max-h-36 overflow-y-auto">
+        {suggestion.suggestions.map((item, idx) => {
+          const isSelected = idx === suggestion.selectedIndex;
+          const isStub = Boolean(item.isStub);
+
+          return (
+            <button
+              key={`${item.title}-${idx}`}
+              type="button"
+              onMouseDown={e => {
+                e.preventDefault();
+                onApply(item);
+              }}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-medium transition-all flex items-center space-x-1.5 cursor-pointer shadow-sm ${
+                isSelected
+                  ? 'bg-obsidian-purple text-white ring-1 ring-purple-400 border border-purple-400/50 shadow-md scale-[1.02]'
+                  : isStub
+                  ? 'bg-amber-950/30 text-amber-300 hover:bg-amber-900/40 border border-amber-800/40'
+                  : 'bg-obsidian-card hover:bg-obsidian-hover text-zinc-300 hover:text-white border border-obsidian-border'
+              }`}
+            >
+              {isStub ? (
+                <span className="flex items-center space-x-1 text-amber-300">
+                  <Plus className="w-3 h-3" />
+                  <span>Create Stub: <strong>[[{item.title}]]</strong></span>
+                </span>
+              ) : (
+                <>
+                  <span>[[{item.title}]]</span>
+                  {item.category && (
+                    <span className="text-[9px] px-1 py-0.2 rounded bg-obsidian-surface text-obsidian-textFaint uppercase font-mono border border-obsidian-borderSubtle">
+                      {item.category}
+                    </span>
+                  )}
+                </>
+              )}
+              {isSelected && (
+                <span className="text-[9px] px-1 py-0.2 rounded bg-black/40 text-purple-200 font-sans font-normal border border-purple-300/30 ml-1">
+                  ↵
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
-import { getNoteBySlug, getAllNotes, renderMarkdown, KNOWN_WORLDS, slugify, getCharacterAvatar } from '@/lib/vault';
+import { getNoteBySlug, getAllNotes, renderMarkdown, KNOWN_WORLDS, slugify, getCharacterAvatar, getBacklinksForSlugOrTitle } from '@/lib/vault';
 import { formatPlayerName, formatAuthors, formatAuthorName } from '@/lib/constants';
 import { getGuildCharacters, getGuildSessions, getGuildWorlds, getGuildQuests, findGuildSessionForNote } from '@/lib/guild';
 import { getSession } from '@/lib/auth';
@@ -28,7 +28,20 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-export default async function NotePage({ params }: { params: { slug: string } }) {
+function formatTitleFromSlug(slug: string): string {
+  return slug
+    .replace(/[-_]+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, char => char.toUpperCase());
+}
+
+export default async function NotePage({
+  params,
+  searchParams,
+}: {
+  params: { slug: string };
+  searchParams?: { title?: string; stub?: string };
+}) {
   const noteSlug = decodeURIComponent(params?.slug || '');
 
   // If this slug is for one of the primary campaign worlds, redirect to the unified world page immediately
@@ -43,7 +56,165 @@ export default async function NotePage({ params }: { params: { slug: string } })
 
   const note = getNoteBySlug(noteSlug);
   if (!note) {
-    notFound();
+    const rawTitle = searchParams?.title ? decodeURIComponent(searchParams.title).trim() : '';
+    const displayTitle = rawTitle || formatTitleFromSlug(noteSlug);
+    const session = await getSession();
+    const backlinks = getBacklinksForSlugOrTitle(noteSlug, displayTitle);
+
+    return (
+      <div className="max-w-4xl mx-auto space-y-8 animate-in fade-in duration-200">
+        {/* Breadcrumb Navigation */}
+        <nav className="flex items-center space-x-2 text-xs text-obsidian-textMuted">
+          <Link href="/" className="hover:text-white transition-colors flex items-center space-x-1">
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Vault</span>
+          </Link>
+          <span>/</span>
+          <span className="text-obsidian-textFaint">Stubs &amp; Unwritten Articles</span>
+          <span>/</span>
+          <span className="text-zinc-300 font-medium truncate max-w-xs">{displayTitle}</span>
+        </nav>
+
+        {/* Ghost Page Card */}
+        <div className="p-6 sm:p-8 rounded-2xl bg-obsidian-surface/60 border border-dashed border-obsidian-purpleBorder/70 shadow-lg space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-obsidian-borderSubtle pb-6">
+            <div className="space-y-2">
+              <div className="inline-flex items-center space-x-2 px-2.5 py-1 rounded-full bg-purple-950/40 text-purple-300 border border-purple-800/40 text-xs font-mono">
+                <Sparkles className="w-3.5 h-3.5 text-obsidian-purpleLight" />
+                <span>Unwritten Article Stub</span>
+              </div>
+              <h1 className="text-3xl font-extrabold text-white tracking-tight">
+                {displayTitle}
+              </h1>
+              <p className="text-xs text-obsidian-textMuted">
+                Wiki reference: <code className="text-obsidian-purpleLight font-mono">[[{displayTitle}]]</code>
+              </p>
+            </div>
+
+            {session?.canEdit ? (
+              <Link
+                href={`/editor?title=${encodeURIComponent(displayTitle)}&slug=${encodeURIComponent(noteSlug)}`}
+                className="inline-flex items-center justify-center space-x-2 px-5 py-2.5 bg-obsidian-purple hover:bg-obsidian-purpleHover rounded-xl text-xs font-bold text-white transition-all shadow-md shrink-0 ring-1 ring-purple-400/40"
+              >
+                <FilePenLine className="w-4 h-4" />
+                <span>Write this Article</span>
+              </Link>
+            ) : (
+              <a
+                href="/api/auth/login"
+                className="inline-flex items-center justify-center space-x-2 px-4 py-2 bg-obsidian-card hover:bg-obsidian-hover border border-obsidian-border rounded-xl text-xs font-semibold text-white transition-all shrink-0"
+              >
+                <User className="w-3.5 h-3.5 text-obsidian-purpleLight" />
+                <span>Sign in to Write</span>
+              </a>
+            )}
+          </div>
+
+          {/* Explanation Alert */}
+          <div className="p-4 rounded-xl bg-amber-950/20 border border-amber-800/40 space-y-2 text-xs">
+            <div className="flex items-center space-x-2 text-amber-300 font-semibold">
+              <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>This article has not been written yet</span>
+            </div>
+            <p className="text-amber-200/80 leading-relaxed">
+              This page is a placeholder stub. Wikilinks to <strong>[[{displayTitle}]]</strong> point here until a lore document, faction dossier, settlement report, or historical chronicle is authored and published.
+            </p>
+          </div>
+
+          {/* Quick Start Categories */}
+          {session?.canEdit && (
+            <div className="space-y-3 pt-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-obsidian-textFaint block">
+                Choose a category to write this article:
+              </span>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <Link
+                  href={`/editor?title=${encodeURIComponent(displayTitle)}&category=location`}
+                  className="p-3 bg-obsidian-card/70 hover:bg-obsidian-card border border-obsidian-border hover:border-sky-500/50 rounded-xl transition-all text-left group"
+                >
+                  <div className="text-xs font-semibold text-white group-hover:text-sky-300 mb-0.5">Location</div>
+                  <div className="text-[10px] text-obsidian-textFaint">Place, ruin, or settlement</div>
+                </Link>
+                <Link
+                  href={`/editor?title=${encodeURIComponent(displayTitle)}&category=npc`}
+                  className="p-3 bg-obsidian-card/70 hover:bg-obsidian-card border border-obsidian-border hover:border-purple-500/50 rounded-xl transition-all text-left group"
+                >
+                  <div className="text-xs font-semibold text-white group-hover:text-purple-300 mb-0.5">NPC</div>
+                  <div className="text-[10px] text-obsidian-textFaint">Character or historical figure</div>
+                </Link>
+                <Link
+                  href={`/editor?title=${encodeURIComponent(displayTitle)}&category=organization`}
+                  className="p-3 bg-obsidian-card/70 hover:bg-obsidian-card border border-obsidian-border hover:border-amber-500/50 rounded-xl transition-all text-left group"
+                >
+                  <div className="text-xs font-semibold text-white group-hover:text-amber-300 mb-0.5">Organization</div>
+                  <div className="text-[10px] text-obsidian-textFaint">Guild, faction, or council</div>
+                </Link>
+                <Link
+                  href={`/editor?title=${encodeURIComponent(displayTitle)}&category=other`}
+                  className="p-3 bg-obsidian-card/70 hover:bg-obsidian-card border border-obsidian-border hover:border-emerald-500/50 rounded-xl transition-all text-left group"
+                >
+                  <div className="text-xs font-semibold text-white group-hover:text-emerald-300 mb-0.5">Lore / Other</div>
+                  <div className="text-[10px] text-obsidian-textFaint">Item, language, or concept</div>
+                </Link>
+              </div>
+            </div>
+          )}
+
+          {/* Vault Backlinks / Mentions */}
+          <div className="space-y-3 pt-4 border-t border-obsidian-borderSubtle">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-obsidian-textFaint">
+                Referenced In The Wiki ({backlinks.length})
+              </span>
+              {backlinks.length > 0 && (
+                <span className="text-[11px] text-obsidian-textMuted font-mono">
+                  Articles with wikilinks to this stub
+                </span>
+              )}
+            </div>
+
+            {backlinks.length === 0 ? (
+              <p className="text-xs text-obsidian-textFaint italic py-2">
+                No existing articles link to this title yet. You can be the first to author it!
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {backlinks.map(bl => (
+                  <Link
+                    key={bl.slug}
+                    href={`/notes/${bl.slug}`}
+                    className="block p-3 rounded-xl bg-obsidian-card/50 hover:bg-obsidian-card border border-obsidian-border hover:border-obsidian-purple transition-all group"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <div className="flex items-center space-x-2">
+                        <span className="text-xs font-semibold text-white group-hover:text-obsidian-purpleLight transition-colors">
+                          {bl.title}
+                        </span>
+                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-obsidian-surface border border-obsidian-borderSubtle text-obsidian-textFaint uppercase font-mono">
+                          {bl.category}
+                        </span>
+                      </div>
+                      <div className="flex items-center space-x-1">
+                        {bl.worlds?.map(w => (
+                          <span key={w} className="text-[9px] px-1.5 py-0.2 rounded bg-purple-950/40 text-purple-300 border border-purple-800/40 font-mono">
+                            {w}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    {bl.snippet && (
+                      <p className="text-[11px] text-obsidian-textMuted line-clamp-2 leading-relaxed">
+                        {bl.snippet}
+                      </p>
+                    )}
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
   }
 
   const session = await getSession();
